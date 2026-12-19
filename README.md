@@ -132,7 +132,7 @@ The QR page refreshes its status and QR automatically. After the first successfu
 6. Open the Vercel deployment URL. In the dashboard, enter the same `ADMIN_TOKEN` you configured on Render.
 7. If you want a specific Vercel address, open **Project Settings -> Domains**, add the address to this project, and make sure Vercel shows it as valid and assigned to Production. Use the working deployment URL while a domain is not resolving.
 
-The dashboard stores the admin token in that browser's local storage so it can keep making requests. Only enter it on a device and browser you trust.
+The dashboard keeps the admin token in memory by default. Selecting **Remember token on this browser** saves it to local storage. Only enter it on a device and browser you trust.
 
 ## 4. Check that everything works
 
@@ -206,6 +206,131 @@ For large batches, use the dashboard queue. It persists in Supabase, can be paus
 
 Use **Remove** or **Clear All** in the dashboard to delete queue items. The bot keeps the queue in memory while it is running and saves the whole queue back to `baileys_queue`, so deleting the Supabase row directly can cause it to be recreated. Removing an item marked `sending` removes it from the queue, though a WhatsApp send already in progress may still complete.
 
+### List and message WhatsApp groups
+
+Both endpoints use Render's existing `ADMIN_TOKEN`. Send it as `Authorization: Bearer YOUR_ADMIN_TOKEN` over HTTPS. The linked WhatsApp account must be connected. Bailey uses the existing socket with the installed `@whiskeysockets/baileys@7.0.0-rc13`. See the [Baileys group reference](https://baileys.wiki/features/groups) and [message sending reference](https://baileys.wiki/messaging/sending-messages).
+
+**`GET /groups`** returns the joined group chats. Each record contains the group name, group JID, participant count, and the linked account's admin status. `isAdmin` is `null` when Bailey cannot determine the role. Individual participant records are private.
+
+```bash
+curl -fsS -H "Authorization: Bearer $BAILEY_ADMIN_TOKEN" \
+  "$BAILEY_URL/groups"
+```
+
+```json
+{
+  "ok": true,
+  "groups": [
+    {
+      "jid": "120363000000001@g.us",
+      "name": "Waiting list notifications",
+      "participantCount": 12,
+      "isAdmin": true
+    }
+  ]
+}
+```
+
+To retrieve a JID in the Vercel dashboard, open **Group Messaging**, search by name, select the group, and click **Copy JID**. Click **Refresh groups** after adding the linked account to a group or changing its role. You can also copy the `jid` from the API response above.
+
+**`POST /send/group`** sends one message immediately. Pass a group chat `jid`, an explicit `type` (`text`, `image`, or `document`), and the corresponding message content. Text sends require a non-empty `text` string. Bailey verifies group membership and admin-only posting rules before sending. A success returns the Baileys message ID. The response does not confirm delivery or reading, and the group send does not enter the durable queue.
+
+```bash
+curl -fsS -X POST "$BAILEY_URL/send/group" \
+  -H "Authorization: Bearer $BAILEY_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jid":"120363000000001@g.us","type":"text","text":"🔔 Someone new has joined the waiting list!"}'
+```
+
+```json
+{
+  "ok": true,
+  "to": "120363000000001@g.us",
+  "type": "text",
+  "messageId": "MESSAGE_ID"
+}
+```
+
+For API attachments, pass an inline `dataUrl` or standard padded `base64` with optional `fileName`, `mimetype`, and `caption`. You can put the file fields under `file`, as with the existing send API. The group endpoint accepts up to 10 MB of JSON including base64 encoding and supports inline files only. The dashboard group composer sends text.
+
+#### JavaScript fetch
+
+Run this in Node.js with `BAILEY_URL` (the Render origin), `BAILEY_ADMIN_TOKEN`, and `BAILEY_GROUP_JID` set in the environment.
+
+```js
+const { BAILEY_URL, BAILEY_ADMIN_TOKEN, BAILEY_GROUP_JID } = process.env;
+const headers = { Authorization: `Bearer ${BAILEY_ADMIN_TOKEN}` };
+
+const list = await fetch(new URL("/groups", BAILEY_URL), { headers });
+if (!list.ok) throw new Error(`Group lookup failed (HTTP ${list.status})`);
+const { groups } = await list.json();
+console.log(groups.map(({ name, jid }) => ({ name, jid })));
+
+const send = await fetch(new URL("/send/group", BAILEY_URL), {
+  method: "POST",
+  headers: { ...headers, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    jid: BAILEY_GROUP_JID,
+    type: "text",
+    text: "*Waiting list*\nSomeone new has joined."
+  })
+});
+const sent = await send.json();
+if (!send.ok || !sent.ok) throw new Error(sent.error || `Send failed (HTTP ${send.status})`);
+console.log(sent.messageId);
+```
+
+#### Google Forms with Apps Script
+
+1. Open the Google Form's bound Apps Script project. In **Project Settings → Script properties**, add `BAILEY_URL`, `BAILEY_ADMIN_TOKEN`, and `BAILEY_GROUP_JID`. Use your Render URL and start with a designated test group's JID. Limit script editor access because the token grants admin access to Bailey. [Apps Script Properties Service](https://developers.google.com/apps-script/guides/properties)
+2. Add the function below. It sends a generic notification without including form answers.
+3. In **Triggers**, add an installable trigger for `notifyBaileyOnFormSubmit` with the event source **From form** and the event type **On form submit**. Authorize the script, submit a test response through the form, and check **Executions** and the designated test group. No Apps Script web app deployment is required. [Installable triggers](https://developers.google.com/apps-script/guides/triggers/installable)
+
+```js
+function notifyBaileyOnFormSubmit() {
+  const settings = PropertiesService.getScriptProperties();
+  const url = settings.getProperty("BAILEY_URL");
+  const token = settings.getProperty("BAILEY_ADMIN_TOKEN");
+  const jid = settings.getProperty("BAILEY_GROUP_JID");
+  if (!url || !token || !jid) throw new Error("Missing Bailey script properties");
+
+  const response = UrlFetchApp.fetch(url.replace(/\/$/, "") + "/send/group", {
+    method: "post",
+    headers: { Authorization: "Bearer " + token },
+    contentType: "application/json",
+    payload: JSON.stringify({
+      jid,
+      type: "text",
+      text: "🔔 Someone new has joined the waiting list!"
+    }),
+    followRedirects: false,
+    muteHttpExceptions: true
+  });
+  const status = response.getResponseCode();
+  if (status !== 200) throw new Error("Bailey group send failed (HTTP " + status + ")");
+  const result = JSON.parse(response.getContentText());
+  if (!result.ok || !result.messageId) throw new Error("Bailey did not confirm the group send");
+  console.log("Bailey message ID " + result.messageId);
+}
+```
+
+#### Group errors and rollout
+
+| Status | What to check |
+| --- | --- |
+| `400` | Check the JSON, message type, required content, and exact JID from `GET /groups`. |
+| `401` | Use the same admin token configured on Render. |
+| `403` | Add the linked account to the group and confirm it is an admin if posting is restricted. |
+| `413` | Send a smaller inline attachment. The JSON request limit is 10 MB. |
+| `415` | Send the request as `application/json`. |
+| `429` | WhatsApp rate limited the request. Reduce send frequency. |
+| `502` | WhatsApp lookup or sending failed. After an uncertain send, check the group before retrying to avoid duplicates. |
+| `503` | Wait for WhatsApp to reconnect and confirm `connected` on `/health`. |
+
+Deploy the Render API first, then the Vercel dashboard. You can use the existing environment settings and Supabase session. Run `npm test` for mocked API coverage. Start with a designated test group before enabling the form trigger for the intended chat.
+
+Baileys is an unofficial WhatsApp Web client. WhatsApp changes can disrupt operation. Render Free can also spin down, and group sends have no durable retry or deduplication. Monitor Apps Script execution failures, and check for delivery before retrying a timed-out request. [Baileys introduction](https://baileys.wiki/), [Render Free limitations](https://render.com/docs/free)
+
 ## 5. Keep the Render Free service awake (optional)
 
 This repository includes `.github/workflows/keepalive.yml`, which requests `/health` every five minutes. The workflow currently uses `https://whatsappbotbailey.onrender.com`. If your Render URL is different, edit that workflow to use your service URL and push the change to GitHub.
@@ -267,6 +392,8 @@ The bulk message editor includes a live preview for WhatsApp text formatting. Ty
 | `GET` | `/status` | Admin token | Status, QR availability, and last bot error |
 | `GET` | `/qr` | Admin token | QR login page |
 | `POST` | `/send` | Admin token | Send one WhatsApp message immediately |
+| `GET` | `/groups` | Admin token | List joined WhatsApp group chats and linked-account admin status |
+| `POST` | `/send/group` | Admin token | Send one WhatsApp group message immediately |
 | `GET/POST` | `/queue` | Admin token | Read or add queue messages |
 | `POST` | `/queue/start`, `/queue/pause`, `/queue/settings`, `/queue/remove` | Admin token | Control the send queue |
 | `POST` | `/session/reset` | Admin token | Clear the linked session and request a new QR |

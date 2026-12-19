@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import ExcelJS from "exceljs";
 import {
   Activity,
@@ -17,6 +17,7 @@ import {
   Server,
   Trash2,
   Upload,
+  Users,
   XCircle
 } from "lucide-react";
 
@@ -25,6 +26,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { GroupMessaging } from "@/components/group-messaging";
+import { splitQueuedMessage, WhatsAppPreview } from "@/components/whatsapp-preview";
 
 const defaultBotUrl =
   process.env.NEXT_PUBLIC_DEFAULT_BOT_URL || "https://whatsappbotbailey.onrender.com";
@@ -257,88 +260,6 @@ function formatPhoneForInput(value: string) {
   return normalizePhone(trimmed);
 }
 
-function splitQueuedMessage(text: string) {
-  return text
-    .split(/\s*\/br\s*/i)
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-function renderWhatsAppFormatting(text: string): ReactNode[] {
-  const pattern = /(```[\s\S]+?```|`[^`\n]+`|\*[^*\n]+\*|_[^_\n]+_|~[^~\n]+~)/g;
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
-  let tokenIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = pattern.exec(text))) {
-    const [token] = match;
-    if (match.index > cursor) {
-      nodes.push(text.slice(cursor, match.index));
-    }
-
-    const content = token.startsWith("```")
-      ? token.slice(3, -3)
-      : token.slice(1, -1);
-    const key = `format-${tokenIndex++}`;
-
-    if (token.startsWith("```")) {
-      nodes.push(<code className="whatsappCodeBlock" key={key}>{content}</code>);
-    } else if (token.startsWith("`")) {
-      nodes.push(<code key={key}>{content}</code>);
-    } else if (token.startsWith("*")) {
-      nodes.push(<strong key={key}>{content}</strong>);
-    } else if (token.startsWith("_")) {
-      nodes.push(<em key={key}>{content}</em>);
-    } else {
-      nodes.push(<s key={key}>{content}</s>);
-    }
-
-    cursor = match.index + token.length;
-  }
-
-  if (cursor < text.length) {
-    nodes.push(text.slice(cursor));
-  }
-
-  return nodes;
-}
-
-function WhatsAppPreview({ text, height }: { text: string; height: number | null }) {
-  const previewParts = splitQueuedMessage(text);
-
-  return (
-    <aside
-      className="whatsappPreview"
-      aria-label="WhatsApp formatted message preview"
-      style={height ? { height } : undefined}
-    >
-      <div className="whatsappPreviewHeader">
-        <strong>WhatsApp preview</strong>
-        <span>Formatting</span>
-      </div>
-      <div className="whatsappPreviewChat">
-        {previewParts.length ? (
-          previewParts.map((part, index) => (
-            <div className="whatsappPreviewBubble" key={`preview-${index}`}>
-              {previewParts.length > 1 ? (
-                <span className="whatsappPreviewPartLabel">Message {index + 1}</span>
-              ) : null}
-              <div className="whatsappPreviewText">{renderWhatsAppFormatting(part)}</div>
-              <span className="whatsappPreviewTime">now</span>
-            </div>
-          ))
-        ) : (
-          <p className="whatsappPreviewEmpty">Your message preview will appear here.</p>
-        )}
-      </div>
-      <p className="whatsappPreviewNote">
-        Uses *bold*, _italic_, ~strikethrough~, and backticks for monospace.
-      </p>
-    </aside>
-  );
-}
-
 function rowsToQueueItems(rows: string[][], defaultText: string, file?: UploadFile) {
   if (!rows.length) {
     return [];
@@ -564,6 +485,7 @@ function getSendErrorMessage(result: ProxyResult) {
 export default function Home() {
   const [baseUrl, setBaseUrl] = useState(defaultBotUrl);
   const [adminToken, setAdminToken] = useState("");
+  const [adminTokenRevision, setAdminTokenRevision] = useState(0);
   const [rememberToken, setRememberToken] = useState(false);
   const [singlePhone, setSinglePhone] = useState("");
   const [singleText, setSingleText] = useState("Hello from dashboard");
@@ -576,7 +498,7 @@ export default function Home() {
   const [bulkRecipientName, setBulkRecipientName] = useState("");
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
-  const [activeTab, setActiveTab] = useState<"bulk" | "single">("bulk");
+  const [activeTab, setActiveTab] = useState<"bulk" | "single" | "group">("bulk");
   const [queueSettings, setQueueSettings] = useState<QueueSettings>({
     batchSize: 5,
     batchWaitMs: 5 * 60 * 1000,
@@ -650,7 +572,7 @@ export default function Home() {
       setRememberToken(true);
     }
 
-    if (storedActiveTab === "bulk" || storedActiveTab === "single") {
+    if (storedActiveTab === "bulk" || storedActiveTab === "single" || storedActiveTab === "group") {
       setActiveTab(storedActiveTab);
     }
 
@@ -669,6 +591,7 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    if (activeTab === "group") return;
     const textarea = activeTab === "single" ? singleTextAreaRef.current : bulkTextAreaRef.current;
     const updateHeight = activeTab === "single" ? setSinglePreviewHeight : setBulkPreviewHeight;
 
@@ -1335,7 +1258,10 @@ export default function Home() {
           <Input
             id="adminToken"
             value={adminToken}
-            onChange={(event) => setAdminToken(event.target.value)}
+            onChange={(event) => {
+              setAdminToken(event.target.value);
+              setAdminTokenRevision((revision) => revision + 1);
+            }}
             placeholder="Paste ADMIN_TOKEN"
             type="password"
           />
@@ -1353,14 +1279,14 @@ export default function Home() {
       <Tabs
         value={activeTab}
         onValueChange={(value) => {
-          if (value === "bulk" || value === "single") {
+          if (value === "bulk" || value === "single" || value === "group") {
             setActiveTab(value);
             localStorage.setItem(activeTabStorageKey, value);
           }
         }}
         className="tabsWrap"
       >
-        <TabsList>
+        <TabsList className="messageTabs">
           <TabsTrigger value="bulk">
             <FileSpreadsheet size={16} />
             Bulk Messaging
@@ -1369,7 +1295,20 @@ export default function Home() {
             <Send size={16} />
             Single Message
           </TabsTrigger>
+          <TabsTrigger value="group">
+            <Users size={16} />
+            Group Messaging
+          </TabsTrigger>
         </TabsList>
+
+        <TabsContent value="group" forceMount hidden={activeTab !== "group"}>
+          <GroupMessaging
+            key={JSON.stringify([baseUrl, adminTokenRevision])}
+            active={activeTab === "group"}
+            baseUrl={baseUrl}
+            adminToken={adminToken}
+          />
+        </TabsContent>
 
         <TabsContent value="single">
           <section className="panel formPanel">

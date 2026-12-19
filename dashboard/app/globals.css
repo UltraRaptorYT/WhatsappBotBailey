@@ -357,6 +357,34 @@ h2 {
   gap: 14px;
 }
 
+.groupToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.groupDetails {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.groupError {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.formPanel [role="status"] {
+  margin-block: 0;
+}
+
+.formPanel [role="status"]:empty {
+  position: absolute;
+}
+
 .panelTitle {
   display: flex;
   align-items: center;
@@ -666,6 +694,13 @@ pre {
 }
 
 @media (max-width: 520px) {
+  .messageTabs .ui-tabs-trigger {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px 7px;
+    line-height: 1.15;
+  }
+
   .shell {
     width: calc(100vw - 20px);
     padding: 16px 0;
