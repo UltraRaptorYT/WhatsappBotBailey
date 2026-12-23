@@ -270,16 +270,10 @@ This endpoint is used by cron-job.org, UptimeRobot, or GitHub Actions to keep Re
 
 Admin-protected.
 
-Accept token from either:
+Use the admin Bearer header.
 
 ```txt
 Authorization: Bearer ADMIN_TOKEN
-```
-
-or:
-
-```txt
-/status?token=ADMIN_TOKEN
 ```
 
 Return:
@@ -402,7 +396,7 @@ When Baileys emits QR:
 * Convert QR to data URL.
 * Store in `currentQr`.
 * Set `connectionStatus = "qr_required"`.
-* Log that QR is available at `/qr?token=...`.
+* Direct operators to **QR Page** in the signed-in dashboard.
 
 When connection opens:
 
@@ -456,16 +450,10 @@ Implement:
 function requireAdmin(req, res, next)
 ```
 
-It should accept:
+Protected API endpoints use the admin Bearer header.
 
 ```txt
 Authorization: Bearer ADMIN_TOKEN
-```
-
-or query param:
-
-```txt
-?token=ADMIN_TOKEN
 ```
 
 If token is missing or wrong, return:
@@ -528,11 +516,7 @@ Write setup instructions for:
 3. Creating Render Web Service.
 4. Setting Render environment variables.
 5. Deploying from GitHub.
-6. Opening:
-
-```txt
-https://your-render-app.onrender.com/qr?token=YOUR_ADMIN_TOKEN
-```
+6. Signing in to the dashboard and opening **QR Page**. See [README.md](README.md) for dashboard environment variables and scoped group keys.
 
 7. Scanning QR using:
 
@@ -549,7 +533,8 @@ ping
 9. Testing send API with curl:
 
 ```bash
-curl -X POST "https://your-render-app.onrender.com/send?token=YOUR_ADMIN_TOKEN" \
+curl -X POST "https://your-render-app.onrender.com/send" \
+  -H "Authorization: Bearer $BAILEY_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"phone":"6591234567","text":"Hello from Render Baileys"}'
 ```
@@ -615,7 +600,7 @@ The project is complete when:
 * `npm install` works.
 * `npm start` starts an Express server.
 * `/health` returns JSON.
-* `/qr?token=...` displays QR when QR is available.
+* The signed-in dashboard QR page displays the current QR.
 * Scanning QR connects WhatsApp.
 * Supabase table receives auth rows.
 * Restarting the Render service reconnects without needing QR again.

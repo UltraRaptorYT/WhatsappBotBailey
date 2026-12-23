@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { dashboardAdminToken, dashboardJson, sameOrigin } from "@/lib/dashboard-auth";
 
 export const runtime = "nodejs";
 
@@ -26,6 +27,9 @@ function parseDataUrl(dataUrl: string) {
 }
 
 export async function POST(request: Request) {
+  if (!sameOrigin(request)) return dashboardJson({ ok: false, error: "Forbidden" }, 403);
+  if (!await dashboardAdminToken()) return dashboardJson({ ok: false, error: "Sign in to the dashboard" }, 401);
+
   const supabaseUrl = process.env.SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const bucket = process.env.SUPABASE_STORAGE_BUCKET || "whatsapp-temp";

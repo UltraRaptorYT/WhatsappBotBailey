@@ -10,13 +10,15 @@ import P from "pino";
 import QRCode from "qrcode";
 import { createClient } from "@supabase/supabase-js";
 import { useSupabaseAuthState } from "./supabase-auth.js";
-import { createAdminMiddleware } from "./admin-auth.js";
+import { createAdminMiddleware, createRateLimit } from "./admin-auth.js";
 import { buildMessagePayload } from "./message-payload.js";
-import { createGroupRouter } from "./group-routes.js";
+import { createGroupRouter, parseGroupKeys } from "./group-routes.js";
 
 const app = express();
 const port = process.env.PORT || 3000;
 const requireAdmin = createAdminMiddleware(process.env.ADMIN_TOKEN);
+const groupKeys = parseGroupKeys(process.env.GROUP_API_KEYS, process.env.ADMIN_TOKEN);
+const adminJson = express.json({ limit: process.env.JSON_LIMIT || "100mb" });
 const faviconPath = fileURLToPath(new URL("./dashboard/public/brand/favicon.ico", import.meta.url));
 
 let sock;
@@ -256,10 +258,10 @@ function cleanupSocket() {
 
 app.use(createGroupRouter({
   requireAdmin,
+  groupKeys,
   getConnectedSocket: () => connectionStatus === "connected" ? sock : undefined,
   buildMessagePayload
 }));
-app.use(express.json({ limit: process.env.JSON_LIMIT || "100mb" }));
 
 function cleanPhoneToJid(phone) {
   const digits = String(phone || "").replace(/\D/g, "");
@@ -336,7 +338,7 @@ app.get("/status", requireAdmin, (_req, res) => {
   });
 });
 
-app.get("/qr", requireAdmin, (req, res) => {
+app.get("/qr", requireAdmin, createRateLimit(120), (req, res) => {
   res.set({
     "Cache-Control": "no-store, no-cache, must-revalidate, private",
     Pragma: "no-cache",
@@ -419,9 +421,7 @@ app.get("/qr", requireAdmin, (req, res) => {
       const instructions = document.getElementById("instructions");
       const hint = document.getElementById("hint");
       const errorEl = document.getElementById("error");
-      const query = new URLSearchParams(window.location.search);
-      query.set("format", "json");
-      const statusUrl = window.location.pathname + "?" + query.toString();
+      const statusUrl = "/qr?format=json";
       let polling = false;
 
       function showQr(qr) {
@@ -477,7 +477,7 @@ app.get("/qr", requireAdmin, (req, res) => {
         polling = true;
         try {
           const response = await fetch(statusUrl, { cache: "no-store", headers: { Accept: "application/json" } });
-          if (!response.ok) throw new Error(response.status === 401 ? "This link is no longer authorized. Reopen it with the admin token." : "The bot returned HTTP " + response.status + ". Retrying…");
+          if (!response.ok) throw new Error(response.status === 401 ? "Sign in to the dashboard to view the QR code." : "The bot returned HTTP " + response.status + ". Retrying…");
           renderState(await response.json());
         } catch (error) {
           statusEl.dataset.state = "disconnected";
@@ -544,12 +544,12 @@ async function sendMessageBody(body) {
   }
 }
 
-app.post("/send", requireAdmin, async (req, res) => {
+app.post("/send", requireAdmin, createRateLimit(120), adminJson, async (req, res) => {
   const result = await sendMessageBody(req.body || {});
   res.status(result.status).json(result.body);
 });
 
-app.post("/session/reset", requireAdmin, async (_req, res, next) => {
+app.post("/session/reset", requireAdmin, createRateLimit(5), async (_req, res, next) => {
   try {
     await resetWhatsAppSession({ pauseQueue: true });
     res.json({ ok: true, status: connectionStatus, message: "Login reset. Refresh the QR page in a few seconds." });
@@ -697,7 +697,7 @@ app.get("/queue", requireAdmin, (_req, res) => {
   res.json(getQueueSnapshot());
 });
 
-app.post("/queue", requireAdmin, async (req, res, next) => {
+app.post("/queue", requireAdmin, createRateLimit(30), adminJson, async (req, res, next) => {
   const rawItems = Array.isArray(req.body?.items) ? req.body.items : [req.body || {}];
   const items = rawItems.flatMap(buildQueuedItems);
 
@@ -728,13 +728,13 @@ app.post("/queue/pause", requireAdmin, async (_req, res, next) => {
   res.json(getQueueSnapshot());
 });
 
-app.post("/queue/settings", requireAdmin, async (req, res, next) => {
+app.post("/queue/settings", requireAdmin, adminJson, async (req, res, next) => {
   queueSettings = normalizeQueueSettings(req.body || {});
   try { await saveQueueStore(); } catch (error) { return next(error); }
   res.json(getQueueSnapshot());
 });
 
-app.post("/queue/requeue", requireAdmin, async (req, res, next) => {
+app.post("/queue/requeue", requireAdmin, adminJson, async (req, res, next) => {
   const id = req.body?.id ? String(req.body.id) : "";
 
   if (id) {
@@ -761,7 +761,7 @@ app.post("/queue/requeue", requireAdmin, async (req, res, next) => {
   res.json(getQueueSnapshot());
 });
 
-app.post("/queue/remove", requireAdmin, async (req, res, next) => {
+app.post("/queue/remove", requireAdmin, adminJson, async (req, res, next) => {
   const id = req.body?.id ? String(req.body.id) : "";
   const item = sendQueue.find((entry) => entry.id === id);
 
@@ -776,7 +776,7 @@ app.post("/queue/remove", requireAdmin, async (req, res, next) => {
   res.json(getQueueSnapshot());
 });
 
-app.post("/queue/clear", requireAdmin, async (req, res, next) => {
+app.post("/queue/clear", requireAdmin, adminJson, async (req, res, next) => {
   const status = req.body?.status ? String(req.body.status) : "";
   const removableStatuses = new Set(["sent", "failed"]);
 
@@ -788,6 +788,17 @@ app.post("/queue/clear", requireAdmin, async (req, res, next) => {
 
   try { await saveQueueStore(); } catch (error) { return next(error); }
   res.json(getQueueSnapshot());
+});
+
+app.use((error, _req, res, next) => {
+  if (res.headersSent) return next(error);
+  const errors = {
+    400: "Invalid request body",
+    413: "Request body too large",
+    415: "Unsupported request encoding"
+  };
+  const message = errors[error.status];
+  res.status(message ? error.status : 500).json({ ok: false, error: message || "Internal server error" });
 });
 
 async function startBot() {
@@ -823,7 +834,7 @@ async function startBot() {
     if (qr) {
       currentQr = await QRCode.toDataURL(qr);
       connectionStatus = "qr_required";
-      console.log("QR generated. Open /qr?token=YOUR_ADMIN_TOKEN to scan.");
+      console.log("QR generated. Open QR Page in the signed-in dashboard to scan.");
     }
 
     if (connection === "open") {

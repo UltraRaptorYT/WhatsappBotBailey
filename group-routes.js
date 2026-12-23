@@ -1,7 +1,9 @@
 import express from "express";
 import { jidNormalizedUser } from "@whiskeysockets/baileys";
+import { bearerToken, createRateLimit, secretsMatch } from "./admin-auth.js";
 
 const groupJidPattern = /^\d+(?:-\d+)?@g\.us$/;
+const isGroupJid = (jid) => typeof jid === "string" && groupJidPattern.test(jid) && jid.endsWith("@g.us");
 const messageTypes = new Set(["text", "image", "document"]);
 const groupJson = express.json({ limit: "10mb" });
 
@@ -24,20 +26,24 @@ function fail(res, status, error) {
   return res.status(status).json({ ok: false, error });
 }
 
-function groupResponseHeaders(_req, res, next) {
-  // The Vercel dashboard and API use separate origins and an explicit Bearer token.
-  res.set({
-    "Access-Control-Allow-Origin": "*",
-    "Cache-Control": "no-store"
+export function parseGroupKeys(config, adminToken) {
+  if (!config?.trim()) return [];
+  const error = new Error("Invalid GROUP_API_KEYS configuration");
+  let keys;
+  try {
+    keys = JSON.parse(config);
+  } catch {
+    throw error;
+  }
+  const usedTokens = new Set([adminToken]);
+  if (!Array.isArray(keys)) throw error;
+  return keys.map((key) => {
+    const { token, groups } = key ?? {};
+    if (typeof token !== "string" || !/^[a-fA-F0-9]{64}$/.test(token) || usedTokens.has(token) ||
+        !Array.isArray(groups) || !groups.length || !groups.every(isGroupJid)) throw error;
+    usedTokens.add(token);
+    return { token, groups: new Set(groups) };
   });
-  next();
-}
-
-function groupPreflight(method) {
-  return (_req, res) => res.set({
-    "Access-Control-Allow-Methods": method,
-    "Access-Control-Allow-Headers": "Authorization, Content-Type"
-  }).sendStatus(204);
 }
 
 function parseGroupBody(req, res, next) {
@@ -52,7 +58,7 @@ function parseGroupBody(req, res, next) {
 }
 
 function validateMessage(body) {
-  if (typeof body?.jid !== "string" || !groupJidPattern.test(body.jid) || !body.jid.endsWith("@g.us")) {
+  if (!isGroupJid(body?.jid)) {
     return "A valid group JID ending in @g.us is required";
   }
   if (!messageTypes.has(body.type)) return "Type must be text, image or document";
@@ -82,12 +88,21 @@ function validateMessage(body) {
   return null;
 }
 
-export function createGroupRouter({ requireAdmin, getConnectedSocket, buildMessagePayload }) {
+export function createGroupRouter({ requireAdmin, groupKeys = [], getConnectedSocket, buildMessagePayload }) {
   const router = express.Router();
-  router.options("/groups", groupResponseHeaders, groupPreflight("GET"));
-  router.options("/send/group", groupResponseHeaders, groupPreflight("POST"));
+  const limitAdminSends = createRateLimit(30);
+  const keys = groupKeys.map((key) => ({ ...key, limitSends: createRateLimit(30) }));
 
-  router.get("/groups", groupResponseHeaders, requireAdmin, async (_req, res) => {
+  function authorizeGroupSend(req, res, next) {
+    res.set("Cache-Control", "no-store");
+    const token = bearerToken(req);
+    const key = keys.find((candidate) => secretsMatch(token, candidate.token));
+    if (!key) return requireAdmin(req, res, () => limitAdminSends(req, res, next));
+    res.locals.allowedGroups = key.groups;
+    return key.limitSends(req, res, next);
+  }
+
+  router.get("/groups", requireAdmin, async (_req, res) => {
     const socket = getConnectedSocket();
     if (!socket) return fail(res, 503, "WhatsApp is not connected");
 
@@ -96,7 +111,7 @@ export function createGroupRouter({ requireAdmin, getConnectedSocket, buildMessa
       if (socket !== getConnectedSocket()) return fail(res, 503, "WhatsApp connection changed");
 
       const groups = Object.values(participating)
-        .filter((group) => groupJidPattern.test(group.id) && !group.isCommunity)
+        .filter((group) => isGroupJid(group.id) && !group.isCommunity)
         .map((group) => ({
           jid: group.id,
           name: group.subject || group.id,
@@ -111,13 +126,16 @@ export function createGroupRouter({ requireAdmin, getConnectedSocket, buildMessa
     }
   });
 
-  router.post("/send/group", groupResponseHeaders, requireAdmin, parseGroupBody, async (req, res) => {
+  router.post("/send/group", authorizeGroupSend, parseGroupBody, async (req, res) => {
     const validationError = validateMessage(req.body);
     if (validationError) return fail(res, 400, validationError);
 
+    const { jid, type, text } = req.body;
+    if (res.locals.allowedGroups && !res.locals.allowedGroups.has(jid)) {
+      return fail(res, 403, "This credential cannot send to that group");
+    }
     const socket = getConnectedSocket();
     if (!socket) return fail(res, 503, "WhatsApp is not connected");
-    const { jid, type, text } = req.body;
 
     let group;
     try {

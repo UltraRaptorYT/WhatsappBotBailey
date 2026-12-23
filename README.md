@@ -79,6 +79,7 @@ You can skip this section if you will send files only by URL or send text messag
    | `SUPABASE_SERVICE_ROLE_KEY` | Your private Supabase service role key |
    | `SESSION_ID` | `main` |
    | `ADMIN_TOKEN` | A long, random secret that you create |
+   | `GROUP_API_KEYS` | Optional JSON array of scoped keys and their allowed group JIDs |
 
    Render provides `PORT` automatically. Optional queue settings are `QUEUE_BATCH_SIZE`, `QUEUE_BATCH_WAIT_MS`, and `QUEUE_SEND_DELAY_MS`.
 
@@ -94,12 +95,7 @@ You can skip this section if you will send files only by URL or send text messag
 
 ### Link WhatsApp the first time
 
-1. Open the QR page, replacing the example URL and token:
-
-   ```text
-   https://your-service.onrender.com/qr?token=YOUR_ADMIN_TOKEN
-   ```
-
+1. Set up the dashboard in the next section. Sign in and click **QR Page**.
 2. On your phone, open **WhatsApp -> Settings -> Linked devices -> Link a device**.
 3. Scan the QR code displayed in the browser.
 4. Wait until the page says WhatsApp is connected.
@@ -114,7 +110,8 @@ The QR page refreshes its status and QR automatically. After the first successfu
 
    | Name | Value |
    | --- | --- |
-   | `NEXT_PUBLIC_DEFAULT_BOT_URL` | The Render service URL, such as `https://your-service.onrender.com` |
+   | `BAILEY_API_ORIGIN` | The Render HTTPS origin, such as `https://your-service.onrender.com` |
+   | `ADMIN_TOKEN` | The same secret you set on Render, as a server-side variable |
    | `NEXT_PUBLIC_MAX_UPLOAD_MB` | `50` (optional; maximum dashboard upload size) |
 
 4. If you enabled Supabase attachment uploads above, also add these **server-side** variables to Vercel:
@@ -132,11 +129,11 @@ The QR page refreshes its status and QR automatically. After the first successfu
 6. Open the Vercel deployment URL. In the dashboard, enter the same `ADMIN_TOKEN` you configured on Render.
 7. If you want a specific Vercel address, open **Project Settings -> Domains**, add the address to this project, and make sure Vercel shows it as valid and assigned to Production. Use the working deployment URL while a domain is not resolving.
 
-The dashboard keeps the admin token in memory by default. Selecting **Remember token on this browser** saves it to local storage. Only enter it on a device and browser you trust.
+Signing in creates an eight-hour HttpOnly session cookie. The dashboard sends requests to its own origin and forwards a fixed set of paths and methods to Bailey using a Bearer header. The QR page uses the same cookie. Sign out to clear it from the browser. Only enter the admin token on a device and browser you trust.
 
 ## 4. Check that everything works
 
-Use the Render service URL in the examples below. Send the admin token as a Bearer token instead of putting it in the URL.
+Use the Render service URL in the examples below. Send the admin token in the `Authorization` header.
 
 ### Check bot status
 
@@ -208,7 +205,7 @@ Use **Remove** or **Clear All** in the dashboard to delete queue items. The bot 
 
 ### List and message WhatsApp groups
 
-Both endpoints use Render's existing `ADMIN_TOKEN`. Send it as `Authorization: Bearer YOUR_ADMIN_TOKEN` over HTTPS. The linked WhatsApp account must be connected. Bailey uses the existing socket with the installed `@whiskeysockets/baileys@7.0.0-rc13`. See the [Baileys group reference](https://baileys.wiki/features/groups) and [message sending reference](https://baileys.wiki/messaging/sending-messages).
+Both endpoints accept Render's `ADMIN_TOKEN` as a Bearer token over HTTPS. Group sends also accept a scoped credential. The linked WhatsApp account must be connected. Bailey uses the existing socket with the installed `@whiskeysockets/baileys@7.0.0-rc13`. See the [Baileys group reference](https://baileys.wiki/features/groups) and [message sending reference](https://baileys.wiki/messaging/sending-messages).
 
 **`GET /groups`** returns the joined group chats. Each record contains the group name, group JID, participant count, and the linked account's admin status. `isAdmin` is `null` when Bailey cannot determine the role. Individual participant records are private.
 
@@ -253,6 +250,16 @@ curl -fsS -X POST "$BAILEY_URL/send/group" \
 
 For API attachments, pass an inline `dataUrl` or standard padded `base64` with optional `fileName`, `mimetype`, and `caption`. You can put the file fields under `file`, as with the existing send API. The group endpoint accepts up to 10 MB of JSON including base64 encoding and supports inline files only. The dashboard group composer sends text.
 
+#### Scoped keys for automations
+
+Copy the destination JID from the signed-in dashboard. Generate a separate token for each automation with `openssl rand -hex 32` and set `GROUP_API_KEYS` on Render. Replace the placeholder and example JID with your own values.
+
+```json
+[{"token":"PASTE_64_HEX_CHARACTERS_HERE","groups":["120363000000001@g.us"]}]
+```
+
+A scoped key can call only `POST /send/group` for its configured destinations. Use it as `Authorization: Bearer GROUP_API_KEY`. To revoke a key, remove its entry and redeploy Render.
+
 #### JavaScript fetch
 
 Run this in Node.js with `BAILEY_URL` (the Render origin), `BAILEY_ADMIN_TOKEN`, and `BAILEY_GROUP_JID` set in the environment.
@@ -282,7 +289,7 @@ console.log(sent.messageId);
 
 #### Google Forms with Apps Script
 
-1. Open the Google Form's bound Apps Script project. In **Project Settings → Script properties**, add `BAILEY_URL`, `BAILEY_ADMIN_TOKEN`, and `BAILEY_GROUP_JID`. Use your Render URL and start with a designated test group's JID. Limit script editor access because the token grants admin access to Bailey. [Apps Script Properties Service](https://developers.google.com/apps-script/guides/properties)
+1. Open the Google Form's bound Apps Script project. In **Project Settings → Script properties**, add `BAILEY_URL`, `BAILEY_GROUP_API_KEY`, and `BAILEY_GROUP_JID`. Use your Render URL and a scoped key for the destination group. [Apps Script Properties Service](https://developers.google.com/apps-script/guides/properties)
 2. Add the function below. It sends a generic notification without including form answers.
 3. In **Triggers**, add an installable trigger for `notifyBaileyOnFormSubmit` with the event source **From form** and the event type **On form submit**. Authorize the script, submit a test response through the form, and check **Executions** and the designated test group. No Apps Script web app deployment is required. [Installable triggers](https://developers.google.com/apps-script/guides/triggers/installable)
 
@@ -290,7 +297,7 @@ console.log(sent.messageId);
 function notifyBaileyOnFormSubmit() {
   const settings = PropertiesService.getScriptProperties();
   const url = settings.getProperty("BAILEY_URL");
-  const token = settings.getProperty("BAILEY_ADMIN_TOKEN");
+  const token = settings.getProperty("BAILEY_GROUP_API_KEY");
   const jid = settings.getProperty("BAILEY_GROUP_JID");
   if (!url || !token || !jid) throw new Error("Missing Bailey script properties");
 
@@ -354,7 +361,7 @@ Render Free services can still sleep or restart, and scheduled GitHub Actions ma
 ### Dashboard
 
 1. Copy `dashboard/.env.example` to `dashboard/.env.local`.
-2. Set `NEXT_PUBLIC_DEFAULT_BOT_URL=http://localhost:3000` for local bot testing. For uploads, also set the Supabase server-side variables described above.
+2. Set `BAILEY_API_ORIGIN=http://localhost:3000` for local bot testing and use the same `ADMIN_TOKEN` as the bot. For uploads, also set the Supabase server-side variables described above.
 3. In a second terminal, run:
 
    ```bash
@@ -393,18 +400,20 @@ The bulk message editor includes a live preview for WhatsApp text formatting. Ty
 | `GET` | `/qr` | Admin token | QR login page |
 | `POST` | `/send` | Admin token | Send one WhatsApp message immediately |
 | `GET` | `/groups` | Admin token | List joined WhatsApp group chats and linked-account admin status |
-| `POST` | `/send/group` | Admin token | Send one WhatsApp group message immediately |
+| `POST` | `/send/group` | Admin token or group key | Send one WhatsApp group message immediately |
 | `GET/POST` | `/queue` | Admin token | Read or add queue messages |
 | `POST` | `/queue/start`, `/queue/pause`, `/queue/settings`, `/queue/remove` | Admin token | Control the send queue |
 | `POST` | `/session/reset` | Admin token | Clear the linked session and request a new QR |
 
-For admin API requests, use either `Authorization: Bearer ADMIN_TOKEN` or `?token=ADMIN_TOKEN`. Prefer the Authorization header for API calls. The QR page uses the query token because it is opened directly in a browser.
+Direct API requests use `Authorization: Bearer ADMIN_TOKEN` or, for an approved group send, a scoped key in the same header. Open **QR Page** from the signed-in dashboard. API clients can request QR data at `/qr?format=json` with the admin Bearer header.
+
+Rate limits run per instance. Group sends allow 30 requests per minute for the admin token and for each scoped key. The bot also limits QR reads, direct sends, queue inserts, and session resets. On Vercel the dashboard limits sign-in attempts by client IP. A rate-limited request returns `429` with `Retry-After`.
 
 ## Troubleshooting
 
 - **Vercel domain does not open:** try the deployment URL from Vercel first. In **Project Settings -> Domains**, attach the desired domain to this project and Production. A browser DNS error happens before requests reach the app.
-- **Dashboard says unauthorized:** enter the Render `ADMIN_TOKEN` in the dashboard and check that it matches the Render environment variable.
-- **QR page says unauthorized:** open it with the correct `?token=...` value. Do not share that full URL.
+- **Dashboard says unauthorized:** check that Vercel and Render have the same server-side `ADMIN_TOKEN` and sign in again.
+- **QR page says unauthorized:** sign in on the same dashboard domain and reopen **QR Page**.
 - **QR page has no QR:** check `/health` and `/status`; the bot may still be starting, reconnecting, or already linked.
 - **Send returns `WhatsApp is not connected`:** wait for `/status` to report `connected`. Check the Render logs for the connection error.
 - **Supabase table error on startup:** confirm both SQL tables were created and Render has the correct project URL and service role key.
@@ -416,3 +425,4 @@ For admin API requests, use either `Authorization: Bearer ADMIN_TOKEN` or `?toke
 - Do not commit `.env`, `.env.local`, auth files, Supabase service role keys, or the admin token.
 - The Supabase service role key belongs only in Render and, if dashboard uploads are enabled, Vercel server-side environment variables.
 - Treat the admin token and saved WhatsApp session as credentials. Anyone with them may be able to send messages from the linked account.
+- If the admin token appeared in a URL or a capture, rotate it on Render and Vercel, then redeploy both. Give external automations their own scoped group keys. Redact authorization and cookie headers in any request logging.

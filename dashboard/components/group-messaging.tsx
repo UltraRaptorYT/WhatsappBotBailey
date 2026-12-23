@@ -19,33 +19,22 @@ type SendResponse = { messageId: string };
 type Feedback = { message: string; error?: boolean };
 
 async function groupApi<T>(
-  baseUrl: string,
-  token: string,
   path: "/groups" | "/send/group",
   signal: AbortSignal,
   payload?: { jid: string; type: "text"; text: string }
 ): Promise<T> {
-  const url = new URL(baseUrl.trim());
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new Error("Enter a valid HTTP or HTTPS bot base URL in settings.");
-  }
-  url.pathname = url.pathname.replace(/\/$/, "") + path;
-
-  const response = await fetch(url, {
-    method: payload ? "POST" : "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(payload ? { "Content-Type": "application/json" } : {})
-    },
-    body: payload ? JSON.stringify(payload) : undefined,
-    credentials: "omit",
+  const response = await fetch("/api/ping", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, method: payload ? "POST" : "GET", payload }),
     redirect: "error",
     cache: "no-store",
     signal
   });
-  const data = await response.json().catch(() => null);
-  if (response.ok && data?.ok === true) return data;
-  if (typeof data?.error === "string") throw new Error(data.error);
+  const result = await response.json().catch(() => null);
+  if (response.ok && result?.data?.ok === true) return result.data;
+  const error = result?.data?.error ?? result?.error;
+  if (typeof error === "string") throw new Error(error);
   throw new Error(`Unexpected bot response (HTTP ${response.status}). Check the bot URL and deployment.`);
 }
 
@@ -55,10 +44,9 @@ function errorText(error: unknown, fallback: string) {
   return fallback;
 }
 
-export function GroupMessaging({ active, baseUrl, adminToken }: {
+export function GroupMessaging({ active, signedIn }: {
   active: boolean;
-  baseUrl: string;
-  adminToken: string;
+  signedIn: boolean;
 }) {
   const [groups, setGroups] = useState<Group[] | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -72,13 +60,13 @@ export function GroupMessaging({ active, baseUrl, adminToken }: {
   const [copyFeedback, setCopyFeedback] = useState<Feedback | null>(null);
 
   useEffect(() => {
-    if (!active || !adminToken) return;
+    if (!active || !signedIn) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       setLoading(true);
       setLoadError("");
       try {
-        const result = await groupApi<GroupResponse>(baseUrl, adminToken, "/groups",
+        const result = await groupApi<GroupResponse>("/groups",
           AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]));
         if (!Array.isArray(result.groups)) throw new Error("The bot returned an invalid group list.");
         if (controller.signal.aborted) return;
@@ -87,7 +75,7 @@ export function GroupMessaging({ active, baseUrl, adminToken }: {
       } catch (error) {
         if (controller.signal.aborted) return;
         setGroups(null);
-        setLoadError(errorText(error, "Could not load groups. Check the bot URL and connection, then refresh."));
+        setLoadError(errorText(error, "Could not load groups. Check the Bailey connection, then refresh."));
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
@@ -96,7 +84,7 @@ export function GroupMessaging({ active, baseUrl, adminToken }: {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [active, adminToken, baseUrl, refresh]);
+  }, [active, signedIn, refresh]);
 
   const selected = groups?.find((group) => group.jid === jid);
   const search = query.trim().toLowerCase();
@@ -120,7 +108,7 @@ export function GroupMessaging({ active, baseUrl, adminToken }: {
     setSendFeedback(null);
     try {
       const { messageId } = await groupApi<SendResponse>(
-        baseUrl, adminToken, "/send/group", AbortSignal.timeout(65000), { jid, type: "text", text }
+        "/send/group", AbortSignal.timeout(65000), { jid, type: "text", text }
       );
       setSendFeedback({ message: `Sent to ${selected.name}. Message ID ${messageId}` });
       setText("");
@@ -143,7 +131,7 @@ export function GroupMessaging({ active, baseUrl, adminToken }: {
         </div>
         <Button
           variant="outline"
-          disabled={!adminToken || loading || sending}
+          disabled={!signedIn || loading || sending}
           onClick={() => {
             setLoading(true);
             setRefresh((value) => value + 1);
@@ -153,7 +141,7 @@ export function GroupMessaging({ active, baseUrl, adminToken }: {
           {loading ? "Loading groups…" : "Refresh groups"}
         </Button>
       </div>
-      {!adminToken && <p className="hint">Enter the admin token to load WhatsApp groups.</p>}
+      {!signedIn && <p className="hint">Sign in to load WhatsApp groups.</p>}
       {loadError && <p className="groupError" role="alert">{loadError}</p>}
       <div className="formGrid">
         <div className="field">

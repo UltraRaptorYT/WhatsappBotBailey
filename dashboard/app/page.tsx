@@ -29,9 +29,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { GroupMessaging } from "@/components/group-messaging";
 import { splitQueuedMessage, WhatsAppPreview } from "@/components/whatsapp-preview";
 
-const defaultBotUrl =
-  process.env.NEXT_PUBLIC_DEFAULT_BOT_URL || "https://whatsappbotbailey.onrender.com";
-const adminTokenStorageKey = "baileys-dashboard-admin-token";
 const activeTabStorageKey = "baileys-dashboard-active-tab";
 const singlePhoneDraftStorageKey = "baileys-dashboard-single-phone-draft";
 const singleMessageDraftStorageKey = "baileys-dashboard-single-message-draft";
@@ -40,6 +37,20 @@ const attachmentDbName = "baileys-dashboard-attachments";
 const attachmentStoreName = "attachments";
 const memoryAttachments = new Map<string, StoredAttachment>();
 const maxUploadBytes = Number(process.env.NEXT_PUBLIC_MAX_UPLOAD_MB || 50) * 1024 * 1024;
+const endpoints = {
+  health: "/health",
+  status: "/status",
+  qr: "/qr",
+  sessionReset: "/session/reset",
+  send: "/send",
+  queue: "/queue",
+  queueStart: "/queue/start",
+  queuePause: "/queue/pause",
+  queueRequeue: "/queue/requeue",
+  queueRemove: "/queue/remove",
+  queueClear: "/queue/clear",
+  queueSettings: "/queue/settings"
+};
 
 type UploadFile = {
   attachmentId: string;
@@ -132,10 +143,6 @@ function moveQueueItemToEnd(items: QueueItem[], id: string, patch: Partial<Queue
   }
 
   return [...items.filter((entry) => entry.id !== id), { ...item, ...patch }];
-}
-
-function joinUrl(baseUrl: string, path: string) {
-  return `${baseUrl.replace(/\/$/, "")}${path}`;
 }
 
 function uid() {
@@ -483,10 +490,10 @@ function getSendErrorMessage(result: ProxyResult) {
 }
 
 export default function Home() {
-  const [baseUrl, setBaseUrl] = useState(defaultBotUrl);
   const [adminToken, setAdminToken] = useState("");
-  const [adminTokenRevision, setAdminTokenRevision] = useState(0);
-  const [rememberToken, setRememberToken] = useState(false);
+  const [signedIn, setSignedIn] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [sessionError, setSessionError] = useState("");
   const [singlePhone, setSinglePhone] = useState("");
   const [singleText, setSingleText] = useState("Hello from dashboard");
   const [singlePreviewHeight, setSinglePreviewHeight] = useState<number | null>(null);
@@ -512,29 +519,11 @@ export default function Home() {
   const [running, setRunning] = useState(false);
   const [busyAction, setBusyAction] = useState("");
   const [result, setResult] = useState<ProxyResult | null>(null);
+  const sessionRevision = useRef(0);
   const runningRef = useRef(false);
   const queueSettingsDraftDirtyRef = useRef(false);
   const singleTextAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const bulkTextAreaRef = useRef<HTMLTextAreaElement | null>(null);
-
-  const endpoints = useMemo(() => {
-    const token = encodeURIComponent(adminToken);
-
-    return {
-      health: joinUrl(baseUrl, "/health"),
-      status: joinUrl(baseUrl, `/status?token=${token}`),
-      qr: joinUrl(baseUrl, `/qr?token=${token}`),
-      sessionReset: joinUrl(baseUrl, `/session/reset?token=${token}`),
-      send: joinUrl(baseUrl, `/send?token=${token}`),
-      queue: joinUrl(baseUrl, `/queue?token=${token}`),
-      queueStart: joinUrl(baseUrl, `/queue/start?token=${token}`),
-      queuePause: joinUrl(baseUrl, `/queue/pause?token=${token}`),
-      queueRequeue: joinUrl(baseUrl, `/queue/requeue?token=${token}`),
-      queueRemove: joinUrl(baseUrl, `/queue/remove?token=${token}`),
-      queueClear: joinUrl(baseUrl, `/queue/clear?token=${token}`),
-      queueSettings: joinUrl(baseUrl, `/queue/settings?token=${token}`)
-    };
-  }, [adminToken, baseUrl]);
 
   const counts = useMemo(
     () => ({
@@ -561,16 +550,11 @@ export default function Home() {
   ];
 
   useEffect(() => {
-    const storedToken = localStorage.getItem(adminTokenStorageKey);
+    localStorage.removeItem("baileys-dashboard-admin-token");
     const storedActiveTab = localStorage.getItem(activeTabStorageKey);
     const storedSinglePhone = localStorage.getItem(singlePhoneDraftStorageKey);
     const storedSingleMessage = localStorage.getItem(singleMessageDraftStorageKey);
     const storedBulkMessage = localStorage.getItem(bulkMessageDraftStorageKey);
-
-    if (storedToken) {
-      setAdminToken(storedToken);
-      setRememberToken(true);
-    }
 
     if (storedActiveTab === "bulk" || storedActiveTab === "single" || storedActiveTab === "group") {
       setActiveTab(storedActiveTab);
@@ -588,6 +572,22 @@ export default function Home() {
       setBulkText(storedBulkMessage);
     }
 
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/session", { cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error();
+        setSignedIn((await response.json()).ok === true);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSessionError("Could not check your dashboard session.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCheckingSession(false);
+      });
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -612,22 +612,42 @@ export default function Home() {
     return () => observer.disconnect();
   }, [activeTab]);
 
-  useEffect(() => {
-    if (rememberToken && adminToken) {
-      localStorage.setItem(adminTokenStorageKey, adminToken);
-    }
+  function endSession(message = "") {
+    sessionRevision.current += 1;
+    runningRef.current = false;
+    setRunning(false);
+    setSignedIn(false);
+    setQueue((items) => items.filter((item) => !item.serverId));
+    setResult(null);
+    setSessionError(message);
+  }
 
-    if (!rememberToken) {
-      localStorage.removeItem(adminTokenStorageKey);
+  async function updateSession() {
+    setCheckingSession(true);
+    setSessionError("");
+    try {
+      const response = await fetch("/api/session", signedIn
+        ? { method: "DELETE" }
+        : { method: "POST", headers: { Authorization: `Bearer ${adminToken}` } });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || "Could not update your dashboard session.");
+      if (signedIn) endSession();
+      else setSignedIn(true);
+    } catch (error) {
+      setSessionError(error instanceof Error ? error.message : "Could not update your dashboard session.");
+    } finally {
+      setAdminToken("");
+      setCheckingSession(false);
     }
-  }, [adminToken, rememberToken]);
+  }
 
   async function callApi(
     action: string,
-    url: string,
+    path: string,
     method: "GET" | "POST" = "GET",
     payload: Record<string, unknown> | null = null
   ): Promise<ProxyResult> {
+    const revision = sessionRevision.current;
     setBusyAction(action);
     setResult(null);
 
@@ -635,17 +655,19 @@ export default function Home() {
       const response = await fetch("/api/ping", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url, method, payload })
+        body: JSON.stringify({ path, method, payload })
       });
       const data = (await response.json()) as ProxyResult;
-      setResult(data);
+      if (revision !== sessionRevision.current) return { ok: false, error: "Dashboard session ended" };
+      if (response.status === 401 && data.status === undefined) endSession("Your dashboard session expired. Sign in again.");
+      else setResult(data);
       return data;
     } catch (error) {
       const data: ProxyResult = {
         ok: false,
         error: error instanceof Error ? error.message : String(error)
       };
-      setResult(data);
+      if (revision === sessionRevision.current) setResult(data);
       return data;
     } finally {
       setBusyAction("");
@@ -937,14 +959,14 @@ export default function Home() {
   }, [queue]);
 
   useEffect(() => {
-    if (!adminToken) {
+    if (!signedIn) {
       return;
     }
 
     refreshServerQueue().catch(() => undefined);
     const interval = window.setInterval(() => refreshServerQueue().catch(() => undefined), 5000);
     return () => window.clearInterval(interval);
-  }, [adminToken, baseUrl]);
+  }, [signedIn]);
 
   async function handleSingleFile(file?: File) {
     try {
@@ -1210,12 +1232,14 @@ export default function Home() {
           <h1>API Dashboard</h1>
         </div>
         <div className="topActions">
-          <Button asChild variant="outline">
-            <a href={endpoints.qr} target="_blank" rel="noreferrer">
-              <FileUp size={17} />
-              QR Page
-            </a>
-          </Button>
+          {signedIn && (
+            <Button asChild variant="outline">
+              <a href={endpoints.qr} target="_blank" rel="noreferrer">
+                <FileUp size={17} />
+                QR Page
+              </a>
+            </Button>
+          )}
           <Button
             variant="outline"
             onClick={() => {
@@ -1223,19 +1247,19 @@ export default function Home() {
                 callApi("session-reset", endpoints.sessionReset, "POST", {});
               }
             }}
-            disabled={busyAction !== "" || !adminToken}
+            disabled={busyAction !== "" || !signedIn}
           >
             <RefreshCw size={17} />
             Reset WhatsApp Login
           </Button>
-          <Button onClick={() => callApi("health", endpoints.health)} disabled={busyAction !== ""}>
+          <Button onClick={() => callApi("health", endpoints.health)} disabled={busyAction !== "" || !signedIn}>
             {busyAction === "health" ? <Loader2 className="spin" size={17} /> : <Activity size={17} />}
             Health
           </Button>
           <Button
             variant="secondary"
             onClick={() => callApi("status", endpoints.status)}
-            disabled={busyAction !== "" || !adminToken}
+            disabled={busyAction !== "" || !signedIn}
           >
             {busyAction === "status" ? <Loader2 className="spin" size={17} /> : <RefreshCw size={17} />}
             Status
@@ -1243,38 +1267,24 @@ export default function Home() {
         </div>
       </section>
 
-      <section className="panel settings">
+      <form className="panel settings" onSubmit={(event) => {
+        event.preventDefault();
+        if (!checkingSession && (signedIn || adminToken)) void updateSession();
+      }}>
+        {signedIn ? <p className="hint">Signed in as administrator</p> : (
+          <div className="field">
+            <Label htmlFor="adminToken">Admin token</Label>
+            <Input id="adminToken" value={adminToken} onChange={(event) => setAdminToken(event.target.value)}
+              placeholder="Paste ADMIN_TOKEN" type="password" autoComplete="off" />
+          </div>
+        )}
         <div className="field">
-          <Label htmlFor="baseUrl">Bot base URL</Label>
-          <Input
-            id="baseUrl"
-            value={baseUrl}
-            onChange={(event) => setBaseUrl(event.target.value)}
-            placeholder="https://your-render-app.onrender.com"
-          />
+          <Button type="submit" variant="outline" disabled={checkingSession || (!signedIn && !adminToken)}>
+            {checkingSession ? "Please wait…" : signedIn ? "Sign out" : "Sign in"}
+          </Button>
+          {sessionError && <p className="groupError" role="alert">{sessionError}</p>}
         </div>
-        <div className="field">
-          <Label htmlFor="adminToken">Admin token</Label>
-          <Input
-            id="adminToken"
-            value={adminToken}
-            onChange={(event) => {
-              setAdminToken(event.target.value);
-              setAdminTokenRevision((revision) => revision + 1);
-            }}
-            placeholder="Paste ADMIN_TOKEN"
-            type="password"
-          />
-          <label className="checkRow">
-            <input
-              checked={rememberToken}
-              onChange={(event) => setRememberToken(event.target.checked)}
-              type="checkbox"
-            />
-            <span>Remember token on this browser</span>
-          </label>
-        </div>
-      </section>
+      </form>
 
       <Tabs
         value={activeTab}
@@ -1303,10 +1313,9 @@ export default function Home() {
 
         <TabsContent value="group" forceMount hidden={activeTab !== "group"}>
           <GroupMessaging
-            key={JSON.stringify([baseUrl, adminTokenRevision])}
+            key={String(signedIn)}
             active={activeTab === "group"}
-            baseUrl={baseUrl}
-            adminToken={adminToken}
+            signedIn={signedIn}
           />
         </TabsContent>
 
@@ -1375,7 +1384,7 @@ export default function Home() {
                 <Upload size={17} />
                 Add To Queue
               </Button>
-              <Button onClick={processQueue} disabled={running || !adminToken || !counts.queued}>
+              <Button onClick={processQueue} disabled={running || !signedIn || !counts.queued}>
                 {running ? <Loader2 className="spin" size={17} /> : <Play size={17} />}
                 Start Queue
               </Button>
@@ -1469,7 +1478,7 @@ export default function Home() {
             <h2>Durable Send Queue</h2>
           </div>
           <div className="queueActions">
-            <Button onClick={processQueue} disabled={running || !adminToken || !counts.queued}>
+            <Button onClick={processQueue} disabled={running || !signedIn || !counts.queued}>
               {running ? <Loader2 className="spin" size={17} /> : <Play size={17} />}
               Resume
             </Button>
@@ -1481,7 +1490,7 @@ export default function Home() {
               <Pause size={17} />
               Pause
             </Button>
-            <Button variant="outline" onClick={refreshServerQueue} disabled={!adminToken}>
+            <Button variant="outline" onClick={refreshServerQueue} disabled={!signedIn}>
               <RefreshCw size={17} />
               Sync
             </Button>
@@ -1532,7 +1541,7 @@ export default function Home() {
           </div>
           <div className="field rateSave">
             <Label>&nbsp;</Label>
-            <Button variant="secondary" onClick={saveQueueSettings} disabled={!adminToken || busyAction === "queue-settings"}>
+            <Button variant="secondary" onClick={saveQueueSettings} disabled={!signedIn || busyAction === "queue-settings"}>
               Save rate controls
             </Button>
           </div>
